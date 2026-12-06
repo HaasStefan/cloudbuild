@@ -42,6 +42,13 @@
       "properties": {
         "name": { "type": "string", "minLength": 1 },
         "command": { "$ref": "#/$defs/command" },
+        "priority": { "type": "integer", "default": 0 },
+        "resources": { "$ref": "#/$defs/resources" },
+        "sandbox": {
+          "type": "string",
+          "enum": ["none", "observe", "hermetic"],
+          "default": "none"
+        },
         "inputs": { "$ref": "#/$defs/patterns" },
         "outputs": { "$ref": "#/$defs/patterns" },
         "dependencies": { "type": "array", "items": { "type": "string" } },
@@ -52,6 +59,15 @@
         "trace": { "type": "boolean", "default": false },
         "timeout_seconds": { "type": "integer", "minimum": 1 },
         "slow_threshold_ms": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "resources": {
+      "type": "object",
+      "properties": {
+        "cpu_weight": { "type": "integer", "minimum": 1, "default": 1 },
+        "memory_budget_mb": { "type": "integer", "minimum": 0, "default": 0 },
+        "max_peak_memory_mb": { "type": "integer", "minimum": 1 }
       },
       "additionalProperties": false
     },

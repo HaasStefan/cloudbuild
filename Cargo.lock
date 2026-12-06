@@ -254,6 +254,7 @@ dependencies = [
  "dirs",
  "futures",
  "glob",
+ "libc",
  "object_store",
  "serde",
  "serde_json",

@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use futures::stream::{FuturesUnordered, StreamExt};
 use serde::Serialize;
 use tokio::sync::Mutex;
@@ -15,8 +16,11 @@ use crate::trace;
 #[derive(Clone, Debug)]
 pub struct BuildOptions {
     pub jobs: usize,
+    pub memory_budget_mb: u32,
     pub force: bool,
     pub trace: bool,
+    pub hermetic: bool,
+    pub output_to_stderr: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -26,6 +30,7 @@ pub struct ActionSummary {
     pub cache: String,
     pub duration_ms: u64,
     pub slow: bool,
+    pub peak_memory_mb: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -36,6 +41,7 @@ pub struct BuildSummary {
     pub local_hits: usize,
     pub remote_hits: usize,
     pub details: Vec<ActionSummary>,
+    pub peak_memory_mb: u64,
 }
 
 pub struct BuildEngine {
@@ -58,24 +64,76 @@ impl BuildEngine {
         let started = Instant::now();
         let graph = BuildGraph::for_targets(&self.manifest, requested)?;
         let action_keys: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let writers: Arc<Mutex<HashMap<PathBuf, String>>> = Arc::new(Mutex::new(HashMap::new()));
         let mut summary = BuildSummary::default();
         let semaphore = Arc::new(tokio::sync::Semaphore::new(self.options.jobs));
+        let memory_budget = if self.options.memory_budget_mb == 0 {
+            None
+        } else {
+            Some(Arc::new(tokio::sync::Semaphore::new(
+                self.options.memory_budget_mb as usize,
+            )))
+        };
         for level in graph.levels() {
             let mut tasks = FuturesUnordered::new();
-            for name in level {
-                let target = self.manifest.target(name)?.clone();
-                let dependencies = graph.dependencies(name).to_vec();
+            let mut ordered = level.clone();
+            ordered.sort_by(|left, right| {
+                let left_priority = self
+                    .manifest
+                    .target(left)
+                    .expect("graph target exists")
+                    .priority;
+                let right_priority = self
+                    .manifest
+                    .target(right)
+                    .expect("graph target exists")
+                    .priority;
+                right_priority
+                    .cmp(&left_priority)
+                    .then_with(|| left.cmp(right))
+            });
+            for name in ordered {
+                let target = self.manifest.target(&name)?.clone();
+                let dependencies = graph.dependencies(&name).to_vec();
                 let manifest = Arc::clone(&self.manifest);
                 let cache = Arc::clone(&self.cache);
                 let keys = Arc::clone(&action_keys);
+                let writers = Arc::clone(&writers);
                 let options = self.options.clone();
                 let permit = Arc::clone(&semaphore);
+                let memory_permit = memory_budget.clone();
                 tasks.push(async move {
-                    let _permit = permit.acquire_owned().await?;
+                    ensure!(
+                        target.resources.cpu_weight <= options.jobs as u32,
+                        "target {} requires cpu_weight {} but the global budget is {}",
+                        target.name,
+                        target.resources.cpu_weight,
+                        options.jobs
+                    );
+                    ensure!(
+                        target.resources.memory_budget_mb <= options.memory_budget_mb
+                            || options.memory_budget_mb == 0,
+                        "target {} requires {} MB but the global memory budget is {} MB",
+                        target.name,
+                        target.resources.memory_budget_mb,
+                        options.memory_budget_mb
+                    );
+                    let _permit = permit
+                        .acquire_many_owned(target.resources.cpu_weight)
+                        .await?;
+                    let _memory_permit = match memory_permit {
+                        Some(semaphore) if target.resources.memory_budget_mb > 0 => Some(
+                            semaphore
+                                .acquire_many_owned(target.resources.memory_budget_mb)
+                                .await?,
+                        ),
+                        _ => None,
+                    };
                     let dependency_keys = {
                         let keys = keys.lock().await;
                         dependencies
-                            .into_iter()
+                            .iter()
+                            .cloned()
                             .map(|name| {
                                 keys.get(&name)
                                     .cloned()
@@ -90,7 +148,9 @@ impl BuildEngine {
                     let action_started = Instant::now();
                     let mut cache_outcome = CacheOutcome::Miss;
                     if !options.force && target.cacheable {
-                        if let Some((record, outcome)) = cache.lookup(&action_key).await? {
+                        if let Some((record, outcome)) =
+                            cache.lookup(&action_key, &target.outputs).await?
+                        {
                             if record
                                 .outputs
                                 .iter()
@@ -105,34 +165,24 @@ impl BuildEngine {
                             &manifest,
                             &target,
                             cache.root(),
-                            options.trace || target.trace,
+                            options.trace
+                                || target.trace
+                                || target.sandbox == crate::manifest::SandboxMode::Observe
+                                || target.sandbox == crate::manifest::SandboxMode::Hermetic
+                                || options.hermetic,
+                            if options.hermetic {
+                                crate::manifest::SandboxMode::Hermetic
+                            } else {
+                                target.sandbox
+                            },
+                            options.output_to_stderr,
                         )
                         .await?;
                         if let Some(report) = &mut execution.trace {
-                            let declared =
-                                crate::cache::expand_patterns(&manifest.root, &target.inputs)?
-                                    .into_iter()
-                                    .filter_map(|path| path.canonicalize().ok())
-                                    .collect::<std::collections::HashSet<_>>();
-                            report.undeclared = report
-                                .files
-                                .iter()
-                                .filter_map(|file| {
-                                    let path = std::path::Path::new(file);
-                                    path.canonicalize().ok().filter(|path| {
-                                        path.starts_with(&manifest.root)
-                                            && path.is_file()
-                                            && !declared.contains(path)
-                                    })
-                                })
-                                .filter_map(|path| {
-                                    path.strip_prefix(&manifest.root)
-                                        .ok()
-                                        .map(|path| path.to_string_lossy().replace('\\', "/"))
-                                })
-                                .collect();
-                            report.undeclared.sort();
-                            report.undeclared.dedup();
+                            analyze_file_access(&manifest, &target, report, &dependencies)?;
+                            register_writes(&manifest.root, &target, report, &writers).await?;
+                            let strict = options.hermetic
+                                || target.sandbox == crate::manifest::SandboxMode::Hermetic;
                             let trace_path = cache.root().join("traces").join(format!(
                                 "{}-{}.json",
                                 target.name.replace('/', "_"),
@@ -150,6 +200,22 @@ impl BuildEngine {
                                     "target accessed files not declared as inputs"
                                 );
                             }
+                            if !report.unauthorized_writes.is_empty() {
+                                tracing::warn!(
+                                    target = %target.name,
+                                    count = report.unauthorized_writes.len(),
+                                    "target wrote files outside declared outputs"
+                                );
+                            }
+                            ensure!(
+                                !strict
+                                    || (report.undeclared.is_empty()
+                                        && report.unauthorized_writes.is_empty()),
+                                "hermetic validation failed for target {}: {} undeclared reads and {} unauthorized writes",
+                                target.name,
+                                report.undeclared.len(),
+                                report.unauthorized_writes.len()
+                            );
                         }
                         if target.cacheable {
                             let record = cache
@@ -184,6 +250,9 @@ impl BuildEngine {
                         .to_owned(),
                         duration_ms,
                         slow,
+                        peak_memory_mb: execution
+                            .as_ref()
+                            .map_or(0, |execution| execution.peak_memory_mb),
                     })
                 });
             }
@@ -195,6 +264,7 @@ impl BuildEngine {
                     _ => summary.executed += 1,
                 }
                 summary.actions += 1;
+                summary.peak_memory_mb = summary.peak_memory_mb.max(detail.peak_memory_mb);
                 summary.details.push(detail);
             }
             summary
@@ -208,4 +278,126 @@ impl BuildEngine {
     pub fn cache(&self) -> &CacheManager {
         &self.cache
     }
+}
+
+fn analyze_file_access(
+    manifest: &ResolvedManifest,
+    target: &crate::TargetSpec,
+    report: &mut trace::TraceReport,
+    dependencies: &[String],
+) -> Result<()> {
+    let declared = crate::cache::expand_patterns(&manifest.root, &target.inputs)?
+        .into_iter()
+        .filter_map(|path| path.strip_prefix(&manifest.root).ok().map(PathBuf::from))
+        .collect::<HashSet<_>>();
+    let mut dependency_outputs = HashSet::new();
+    for dependency in dependencies {
+        let target = manifest.target(dependency)?;
+        for path in crate::cache::expand_patterns(&manifest.root, &target.outputs)? {
+            if let Ok(relative) = path.strip_prefix(&manifest.root) {
+                dependency_outputs.insert(relative.to_path_buf());
+            }
+        }
+    }
+    for access in &report.accesses {
+        let path = Path::new(&access.path);
+        let Ok(relative) = path.strip_prefix(&manifest.root) else {
+            continue;
+        };
+        match access.kind {
+            trace::AccessKind::Read
+            | trace::AccessKind::Metadata
+            | trace::AccessKind::Enumerate => {
+                let allowed = declared.contains(relative)
+                    || dependency_outputs.contains(relative)
+                    || target
+                        .inputs
+                        .iter()
+                        .any(|pattern| pattern_allows_relative(pattern, relative, access.kind))
+                    || dependencies.iter().any(|dependency| {
+                        manifest.target(dependency).is_ok_and(|dependency| {
+                            dependency.outputs.iter().any(|pattern| {
+                                pattern_allows_relative(pattern, relative, access.kind)
+                            })
+                        })
+                    });
+                if !allowed {
+                    report
+                        .undeclared
+                        .push(relative.to_string_lossy().replace('\\', "/"));
+                }
+            }
+            trace::AccessKind::Write => {
+                if !target
+                    .outputs
+                    .iter()
+                    .any(|pattern| pattern_matches_relative(pattern, relative))
+                {
+                    report
+                        .unauthorized_writes
+                        .push(relative.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    report.undeclared.sort();
+    report.undeclared.dedup();
+    report.unauthorized_writes.sort();
+    report.unauthorized_writes.dedup();
+    Ok(())
+}
+
+async fn register_writes(
+    root: &Path,
+    target: &crate::TargetSpec,
+    report: &trace::TraceReport,
+    writers: &Arc<Mutex<HashMap<PathBuf, String>>>,
+) -> Result<()> {
+    let mut registry = writers.lock().await;
+    for access in &report.accesses {
+        if access.kind != trace::AccessKind::Write {
+            continue;
+        }
+        let path = Path::new(&access.path);
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        if let Some(existing) = registry.insert(relative.to_path_buf(), target.name.clone()) {
+            ensure!(
+                existing == target.name,
+                "targets {} and {} both wrote {}",
+                existing,
+                target.name,
+                relative.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn pattern_allows_relative(pattern: &str, relative: &Path, kind: trace::AccessKind) -> bool {
+    let prefix = static_prefix(pattern);
+    let prefix = Path::new(prefix);
+    if relative == prefix
+        || glob::Pattern::new(pattern).is_ok_and(|glob| glob.matches_path(relative))
+    {
+        return true;
+    }
+    kind == trace::AccessKind::Enumerate && prefix.starts_with(relative)
+}
+
+fn pattern_matches_relative(pattern: &str, relative: &Path) -> bool {
+    let pattern = pattern.trim_end_matches("/**").trim_end_matches("\\**");
+    if relative == Path::new(pattern) || relative.starts_with(pattern) {
+        return true;
+    }
+    glob::Pattern::new(pattern).is_ok_and(|pattern| pattern.matches_path(relative))
+}
+
+fn static_prefix(pattern: &str) -> &str {
+    let Some(index) = pattern.find(['*', '?', '[']) else {
+        return pattern;
+    };
+    let prefix = &pattern[..index];
+    prefix.trim_end_matches(['/', '\\'])
 }

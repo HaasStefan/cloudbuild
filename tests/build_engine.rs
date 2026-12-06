@@ -10,8 +10,11 @@ use tempfile::TempDir;
 fn options() -> BuildOptions {
     BuildOptions {
         jobs: 2,
+        memory_budget_mb: 0,
         force: false,
         trace: false,
+        hermetic: false,
+        output_to_stderr: false,
     }
 }
 
@@ -49,7 +52,7 @@ async fn rebuilds_from_local_cache_and_invalidates_changed_inputs() {
                 "args": ["-c", "mkdir -p out; cp src/input.txt out/result.txt"]
             },
             "inputs": ["src/input.txt"],
-            "outputs": ["out/result.txt"]
+            "outputs": ["out/**"]
         }]),
     )
     .await;
@@ -63,9 +66,13 @@ async fn rebuilds_from_local_cache_and_invalidates_changed_inputs() {
     tokio::fs::remove_file(workspace.path().join("out/result.txt"))
         .await
         .unwrap();
+    tokio::fs::write(workspace.path().join("out/stale.txt"), b"stale")
+        .await
+        .unwrap();
 
     let second = engine.build(&["copy".to_owned()]).await.unwrap();
     assert_eq!(second.local_hits, 1);
+    assert!(!workspace.path().join("out/stale.txt").exists());
     assert_eq!(
         tokio::fs::read(workspace.path().join("out/result.txt"))
             .await
@@ -249,4 +256,80 @@ async fn rejects_cycles_and_workspace_escape() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn rejects_global_memory_budget_exhaustion() {
+    let workspace = TempDir::new().unwrap();
+    write_manifest(
+        workspace.path(),
+        serde_json::json!({}),
+        serde_json::json!([{
+            "name": "memory",
+            "command": {"program": "echo", "args": ["ok"]},
+            "resources": {"memory_budget_mb": 8}
+        }]),
+    )
+    .await;
+    let manifest = BuildManifest::load(workspace.path().join("cloudbuild.json"))
+        .await
+        .unwrap();
+    let mut build_options = options();
+    build_options.memory_budget_mb = 4;
+    let engine = BuildEngine::open(manifest, build_options).await.unwrap();
+    let error = engine.build(&["memory".to_owned()]).await.unwrap_err();
+    assert!(format!("{error:#}").contains("global memory budget"));
+}
+
+#[tokio::test]
+async fn enforces_action_peak_memory_limit() {
+    let workspace = TempDir::new().unwrap();
+    write_manifest(
+        workspace.path(),
+        serde_json::json!({}),
+        serde_json::json!([{
+            "name": "memory",
+            "command": {
+                "program": "python3",
+                "args": [
+                    "-c",
+                    "import time; value = bytearray(128 * 1024 * 1024); time.sleep(2)"
+                ]
+            },
+            "resources": {"max_peak_memory_mb": 32}
+        }]),
+    )
+    .await;
+    let manifest = BuildManifest::load(workspace.path().join("cloudbuild.json"))
+        .await
+        .unwrap();
+    let engine = BuildEngine::open(manifest, options()).await.unwrap();
+    let error = engine.build(&["memory".to_owned()]).await.unwrap_err();
+    assert!(format!("{error:#}").contains("max peak memory"));
+}
+
+#[tokio::test]
+async fn rejects_double_write_output_sets() {
+    let workspace = TempDir::new().unwrap();
+    write_manifest(
+        workspace.path(),
+        serde_json::json!({}),
+        serde_json::json!([
+            {
+                "name": "one",
+                "command": {"program": "echo", "args": ["one"]},
+                "outputs": ["out/**"]
+            },
+            {
+                "name": "two",
+                "command": {"program": "echo", "args": ["two"]},
+                "outputs": ["out/shared.txt"]
+            }
+        ]),
+    )
+    .await;
+    let error = BuildManifest::load(workspace.path().join("cloudbuild.json"))
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("overlapping output patterns"));
 }

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use futures::{StreamExt, stream};
 use object_store::aws::AmazonS3Builder;
 use object_store::azure::MicrosoftAzureBuilder;
 use object_store::local::LocalFileSystem;
@@ -87,12 +88,16 @@ impl CacheManager {
         &self.local.root
     }
 
-    pub async fn lookup(&self, key: &str) -> Result<Option<(ActionResult, CacheOutcome)>> {
+    pub async fn lookup(
+        &self,
+        key: &str,
+        output_patterns: &[String],
+    ) -> Result<Option<(ActionResult, CacheOutcome)>> {
         if !self.read {
             return Ok(None);
         }
         if let Some(result) = self.local.read_action(key).await? {
-            self.restore(&result).await?;
+            self.restore(&result, output_patterns).await?;
             return Ok(Some((result, CacheOutcome::LocalHit)));
         }
         let Some(remote) = &self.remote else {
@@ -103,7 +108,7 @@ impl CacheManager {
         };
         let result: ActionResult =
             serde_json::from_slice(&bytes).context("remote action record is invalid")?;
-        self.restore(&result).await?;
+        self.restore(&result, output_patterns).await?;
         self.local.write_action(&result).await?;
         Ok(Some((result, CacheOutcome::RemoteHit)))
     }
@@ -146,22 +151,31 @@ impl CacheManager {
             "target {} completed without producing outputs",
             target.name
         );
+        let mut captured = stream::iter(files)
+            .map(|file| async move {
+                let bytes = tokio::fs::read(&file).await?;
+                let digest = blake3::hash(&bytes).to_hex().to_string();
+                let metadata = tokio::fs::metadata(&file).await?;
+                let relative = file
+                    .strip_prefix(root)
+                    .context("output escapes workspace root")?
+                    .to_path_buf();
+                Ok::<_, anyhow::Error>((
+                    bytes,
+                    CachedOutput {
+                        path: relative,
+                        digest,
+                        size: metadata.len(),
+                        executable: is_executable(&metadata),
+                    },
+                ))
+            })
+            .buffer_unordered(64);
         let mut outputs = Vec::new();
-        for file in files {
-            let bytes = tokio::fs::read(&file).await?;
-            let digest = blake3::hash(&bytes).to_hex().to_string();
-            let metadata = tokio::fs::metadata(&file).await?;
-            let relative = file
-                .strip_prefix(root)
-                .context("output escapes workspace root")?
-                .to_path_buf();
-            self.local.write_blob(&digest, &bytes).await?;
-            outputs.push(CachedOutput {
-                path: relative,
-                digest,
-                size: metadata.len(),
-                executable: is_executable(&metadata),
-            });
+        while let Some(captured) = captured.next().await {
+            let (bytes, output) = captured?;
+            self.local.write_blob(&output.digest, &bytes).await?;
+            outputs.push(output);
         }
         outputs.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(ActionResult {
@@ -209,9 +223,39 @@ impl CacheManager {
         })
     }
 
-    async fn restore(&self, result: &ActionResult) -> Result<()> {
+    async fn restore(&self, result: &ActionResult, output_patterns: &[String]) -> Result<()> {
+        let expected_paths: std::collections::HashSet<_> = result
+            .outputs
+            .iter()
+            .map(|output| output.path.clone())
+            .collect();
         for output in &result.outputs {
-            let target = self.local.workspace_path(&output.path);
+            ensure!(
+                !output.path.is_absolute()
+                    && !output
+                        .path
+                        .components()
+                        .any(|component| matches!(component, std::path::Component::ParentDir)),
+                "cache record contains an unsafe output path: {}",
+                output.path.display()
+            );
+        }
+        let checks = stream::iter(&result.outputs)
+            .map(|output| async move {
+                let target = self.local.workspace_path(&output.path);
+                output_matches(&target, output)
+                    .await
+                    .map(|matches| (output, matches))
+            })
+            .buffer_unordered(64)
+            .collect::<Vec<_>>()
+            .await;
+        let mut verified = Vec::with_capacity(result.outputs.len());
+        for check in checks {
+            let (output, matches) = check?;
+            if matches {
+                continue;
+            }
             let mut bytes = self.local.read_blob(&output.digest).await?;
             if bytes.is_none() {
                 if let Some(remote) = &self.remote {
@@ -227,6 +271,28 @@ impl CacheManager {
                 "cache blob {} failed digest validation",
                 output.digest
             );
+            ensure!(
+                bytes.len() as u64 == output.size,
+                "cache blob {} has an unexpected size",
+                output.digest
+            );
+            verified.push((output, bytes));
+        }
+        for stale in expand_patterns(&self.local.workspace_root, output_patterns)? {
+            let relative = stale
+                .strip_prefix(&self.local.workspace_root)
+                .context("matched output escapes workspace root")?;
+            if expected_paths.contains(relative) {
+                continue;
+            }
+            match tokio::fs::remove_file(&stale).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        for (output, bytes) in verified {
+            let target = self.local.workspace_path(&output.path);
             if let Some(parent) = target.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
@@ -251,6 +317,8 @@ impl CacheManager {
                 "name": target.name,
                 "command": target.command,
                 "working_directory": target.working_directory,
+                "inputs": target.inputs,
+                "outputs": target.outputs,
                 "env": target.env,
                 "dependencies": dependency_keys,
             }),
@@ -264,27 +332,43 @@ impl CacheManager {
             hasher.update(&[0]);
         }
         let files = expand_patterns(root, &target.inputs)?;
-        for path in files {
-            let relative = path
-                .strip_prefix(root)
-                .with_context(|| format!("input {} escapes workspace root", path.display()))?;
-            let metadata = tokio::fs::symlink_metadata(&path).await?;
-            hasher.update(relative.to_string_lossy().replace('\\', "/").as_bytes());
+        let mut records = stream::iter(files)
+            .map(|path| async move {
+                let relative = path
+                    .strip_prefix(root)
+                    .with_context(|| format!("input {} escapes workspace root", path.display()))?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let metadata = tokio::fs::symlink_metadata(&path).await?;
+                let identity = if metadata.file_type().is_symlink() {
+                    let mut identity = b"link".to_vec();
+                    identity.extend_from_slice(
+                        tokio::fs::read_link(&path)
+                            .await?
+                            .to_string_lossy()
+                            .as_bytes(),
+                    );
+                    identity
+                } else {
+                    let bytes = tokio::fs::read(&path).await?;
+                    let mut identity = b"file".to_vec();
+                    identity.extend_from_slice(blake3::hash(&bytes).as_bytes());
+                    identity.extend_from_slice(&metadata.len().to_le_bytes());
+                    identity.push(is_executable(&metadata) as u8);
+                    identity
+                };
+                Ok::<_, anyhow::Error>((relative, identity))
+            })
+            .buffer_unordered(64)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        records.sort_by(|left, right| left.0.cmp(&right.0));
+        for (relative, identity) in records {
+            hasher.update(relative.as_bytes());
             hasher.update(&[0]);
-            if metadata.file_type().is_symlink() {
-                hasher.update(b"link");
-                hasher.update(
-                    tokio::fs::read_link(&path)
-                        .await?
-                        .to_string_lossy()
-                        .as_bytes(),
-                );
-            } else {
-                let bytes = tokio::fs::read(&path).await?;
-                hasher.update(blake3::hash(&bytes).as_bytes());
-                hasher.update(&metadata.len().to_le_bytes());
-                hasher.update(&[is_executable(&metadata) as u8]);
-            }
+            hasher.update(&identity);
             hasher.update(&[0]);
         }
         Ok(hasher.finalize().to_hex().to_string())
@@ -491,7 +575,10 @@ pub struct CacheStats {
 pub fn expand_patterns(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>> {
     let mut files = BTreeMap::new();
     for pattern in patterns {
-        let absolute = root.join(pattern);
+        let recursive_root = pattern
+            .strip_suffix("/**")
+            .or_else(|| pattern.strip_suffix("\\**"));
+        let absolute = root.join(recursive_root.unwrap_or(pattern));
         for entry in glob::glob(
             absolute
                 .to_str()
@@ -523,17 +610,28 @@ fn hash_json<T: Serialize>(hasher: &mut blake3::Hasher, value: &T) -> Result<()>
     Ok(())
 }
 
+#[cfg(unix)]
 fn is_executable(metadata: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
+async fn output_matches(path: &Path, output: &CachedOutput) -> Result<bool> {
+    let metadata = match tokio::fs::metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.len() != output.size || is_executable(&metadata) != output.executable {
+        return Ok(false);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        false
-    }
+    let bytes = tokio::fs::read(path).await?;
+    Ok(blake3::hash(&bytes).to_hex().as_str() == output.digest)
 }
 
 async fn atomic_write(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
@@ -582,4 +680,19 @@ pub fn inherited_environment_names(pass_env: &[String]) -> Vec<String> {
     }
     names.sort();
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_patterns;
+
+    #[test]
+    fn expands_recursive_directory_outputs() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("out")).unwrap();
+        std::fs::write(root.path().join("out/result.txt"), b"result").unwrap();
+        let files = expand_patterns(root.path(), &["out/**".to_owned()]).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with("out/result.txt"));
+    }
 }

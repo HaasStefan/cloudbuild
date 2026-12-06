@@ -11,11 +11,11 @@ Manifest validation -> optional custom resolver -> target DAG
                                                      |
                                       +--------------+--------------+
                                       v                             v
-                               cache lookup                   process runner
+                         cache lookup and exact restore      process runner
                                       |                             |
-                           local -> remote miss              optional OS tracer
-                                      |                             |
-                                      +---------- output capture <---+
+                           local -> remote miss        priority/resource policy
+                                      |              sandbox + typed OS tracer
+                                      +---------- output capture <------------+
                                                      |
                                                      v
                                       action record + BLAKE3 blobs
@@ -30,5 +30,7 @@ Remote storage uses a provider-neutral adapter. S3 and Azure are built on the Ru
 supports private systems without requiring a new engine release.
 
 Tracing is isolated from action execution. Linux wraps the command in `strace`.
-macOS starts `fs_usage` against the launched process ID. Reports never confer
-elevated permission and never suppress capability errors.
+macOS samples the full system during the action with `fs_usage` and filters events
+to the workspace. Each report classifies reads, writes, metadata probes, and
+directory enumeration. Hermetic mode rejects missing inputs, undeclared writes, and
+runtime double writes.

@@ -10,6 +10,13 @@ build daemon. A resolver can generate the JSON target list using any language.
 {
   "name": "compile",
   "command": { "program": "cargo", "args": ["build"] },
+  "priority": 50,
+  "resources": {
+    "cpu_weight": 2,
+    "memory_budget_mb": 2048,
+    "max_peak_memory_mb": 4096
+  },
+  "sandbox": "hermetic",
   "inputs": ["Cargo.toml", "Cargo.lock", "src/**/*.rs"],
   "outputs": ["target/debug/cloudbuild"],
   "dependencies": ["generate"],
@@ -22,6 +29,9 @@ build daemon. A resolver can generate the JSON target list using any language.
   "slow_threshold_ms": 5000
 }
 ```
+
+See [resources and priority](./resources) and [hermetic builds](./hermetic) for
+policy details.
 
 Input and output patterns are relative to the workspace root and cannot escape with
 `..`. Directories are recursively expanded. Symlinks are hashed by link target.

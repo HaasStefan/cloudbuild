@@ -18,4 +18,6 @@ features:
     details: Keep blobs locally or use S3, Azure Blob Storage, a mounted directory, or a custom command provider.
   - title: File tracing
     details: Capture Linux and macOS file access so undeclared inputs become visible instead of remaining invisible cache hazards.
+  - title: Hermetic and resource aware
+    details: Enforce declared inputs and outputs, reject competing writes, and budget CPU, priority, reserved memory, and peak memory per action.
 ---

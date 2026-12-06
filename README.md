@@ -15,6 +15,10 @@ does not depend on BuildXL, DScript, DSC files, or a proprietary resolver.
   adapter.
 - **Observable**: Linux `strace` and macOS `fs_usage` reports show observed file access.
 - **Portable**: Rust CLI and provider configuration that does not assume Windows.
+- **Hermetic**: `sandbox: "hermetic"` restricts writes, traces typed file operations,
+  rejects missing dependencies, and rejects double writes.
+- **Resource aware**: Per-action CPU weights, memory reservations, peak-memory limits,
+  priorities, and a global memory budget.
 - **Predictable configuration**: Versioned JSON is easy to validate, generate, review,
   and consume from any language.
 - **Extensible resolution**: One documented JSON stdin/stdout protocol for custom
@@ -58,6 +62,16 @@ cloudbuild build --format json
 cloudbuild graph
 cloudbuild cache stats
 ```
+
+For a correctness-focused run:
+
+```sh
+cloudbuild build --hermetic
+cloudbuild build --trace
+```
+
+Hermetic mode requires the platform tracing backend. On macOS, `fs_usage` requires
+root privileges. CloudBuild never requests elevation itself.
 
 See the [documentation](docs/index.md) for resolver, cache, tracing, and performance
 guidance.

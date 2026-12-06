@@ -3,10 +3,15 @@
 ## `build`
 
 ```sh
-cloudbuild build [TARGET...] --manifest cloudbuild.json --jobs 8 --trace --force
+cloudbuild build [TARGET...] --manifest cloudbuild.json --jobs 8 \
+  --memory-budget-mb 32768 --trace --hermetic --force
 ```
 
-Use `--format json` for machine-readable timing and cache results.
+Use `--format json` for machine-readable timing, cache, and observed peak-memory
+results.
+
+`--trace` records an observation without enforcing missing dependencies.
+`--hermetic` also applies the platform sandbox and turns observations into errors.
 
 ## `graph`
 

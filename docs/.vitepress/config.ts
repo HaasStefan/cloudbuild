@@ -4,6 +4,7 @@ export default defineConfig({
   title: 'CloudBuild',
   description: 'Fast, flexible, observable builds in Rust',
   cleanUrls: true,
+  lastUpdated: true,
   themeConfig: {
     nav: [
       { text: 'Guide', link: '/guide/quick-start' },
@@ -19,6 +20,8 @@ export default defineConfig({
           { text: 'Custom resolvers', link: '/guide/resolvers' },
           { text: 'Remote cache', link: '/guide/cache' },
           { text: 'File tracing', link: '/guide/tracing' },
+          { text: 'Hermetic builds', link: '/guide/hermetic' },
+          { text: 'Resources and priority', link: '/guide/resources' },
           { text: 'VS Code', link: '/guide/vscode' },
           { text: 'Performance', link: '/guide/performance' }
         ]

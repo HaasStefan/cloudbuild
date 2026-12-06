@@ -99,6 +99,12 @@ pub struct TargetSpec {
     pub name: String,
     pub command: CommandSpec,
     #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub resources: ResourceSpec,
+    #[serde(default)]
+    pub sandbox: SandboxMode,
+    #[serde(default)]
     pub inputs: Vec<String>,
     #[serde(default)]
     pub outputs: Vec<String>,
@@ -117,6 +123,40 @@ pub struct TargetSpec {
     pub timeout_seconds: Option<u64>,
     #[serde(default = "default_slow_threshold")]
     pub slow_threshold_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceSpec {
+    #[serde(default = "default_cpu_weight")]
+    pub cpu_weight: u32,
+    #[serde(default)]
+    pub memory_budget_mb: u32,
+    #[serde(default)]
+    pub max_peak_memory_mb: Option<u32>,
+}
+
+impl Default for ResourceSpec {
+    fn default() -> Self {
+        Self {
+            cpu_weight: 1,
+            memory_budget_mb: 0,
+            max_peak_memory_mb: None,
+        }
+    }
+}
+
+fn default_cpu_weight() -> u32 {
+    1
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Default, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxMode {
+    #[default]
+    None,
+    Observe,
+    Hermetic,
 }
 
 fn default_slow_threshold() -> u64 {
@@ -262,6 +302,11 @@ impl ResolvedManifest {
                 "target {} has an empty command",
                 target.name
             );
+            ensure!(
+                target.resources.cpu_weight > 0,
+                "target {} cpu_weight must be greater than zero",
+                target.name
+            );
         }
         for target in &self.manifest.targets {
             for dependency in &target.dependencies {
@@ -273,7 +318,43 @@ impl ResolvedManifest {
                 );
             }
         }
+        Self::validate_output_exclusivity(&self.manifest.targets)?;
         Ok(())
+    }
+
+    fn validate_output_exclusivity(targets: &[TargetSpec]) -> Result<()> {
+        let mut outputs: Vec<(String, PathBuf)> = Vec::new();
+        for target in targets {
+            for pattern in &target.outputs {
+                let prefix = Self::static_output_prefix(pattern);
+                if prefix.as_os_str().is_empty() {
+                    bail!(
+                        "target {} output pattern {} does not have a safe static prefix",
+                        target.name,
+                        pattern
+                    );
+                }
+                for (owner, existing) in &outputs {
+                    if owner != &target.name
+                        && (prefix.starts_with(existing) || existing.starts_with(&prefix))
+                    {
+                        bail!(
+                            "targets {owner} and {} have overlapping output patterns",
+                            target.name
+                        );
+                    }
+                }
+                outputs.push((target.name.clone(), prefix));
+            }
+        }
+        Ok(())
+    }
+
+    fn static_output_prefix(pattern: &str) -> PathBuf {
+        let Some(index) = pattern.find(['*', '?', '[']) else {
+            return PathBuf::from(pattern);
+        };
+        PathBuf::from(pattern[..index].trim_end_matches(['/', '\\']))
     }
 
     pub fn target(&self, name: &str) -> Result<&TargetSpec> {

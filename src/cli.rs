@@ -57,12 +57,18 @@ struct BuildCommand {
     /// Maximum concurrent actions.
     #[arg(short, long, default_value_t = default_jobs())]
     jobs: usize,
+    /// Total memory, in MiB, reserved across concurrent actions. Zero is unlimited.
+    #[arg(long, default_value_t = 0)]
+    memory_budget_mb: u32,
     /// Ignore cache reads.
     #[arg(long, action = ArgAction::SetTrue)]
     force: bool,
     /// Record OS-level file access for every action.
     #[arg(long, action = ArgAction::SetTrue)]
     trace: bool,
+    /// Apply the hermetic sandbox to every target.
+    #[arg(long, action = ArgAction::SetTrue)]
+    hermetic: bool,
     #[arg(long, value_enum, default_value = "text")]
     format: OutputFormat,
 }
@@ -142,8 +148,11 @@ async fn build(command: BuildCommand) -> Result<()> {
         manifest,
         BuildOptions {
             jobs: command.jobs,
+            memory_budget_mb: command.memory_budget_mb,
             force: command.force,
             trace: command.trace,
+            hermetic: command.hermetic,
+            output_to_stderr: matches!(command.format, OutputFormat::Json),
         },
     )
     .await?;
@@ -284,8 +293,11 @@ async fn cache(command: CacheCommand) -> Result<()> {
         manifest,
         BuildOptions {
             jobs: 1,
+            memory_budget_mb: 0,
             force: false,
             trace: false,
+            hermetic: false,
+            output_to_stderr: false,
         },
     )
     .await?;
