@@ -13,7 +13,7 @@ Create a manifest:
 cloudbuild init
 ```
 
-Declare source globs, output globs, dependencies, and a command:
+Declare command, dependency order, and observation opt-outs:
 
 ```json
 {
@@ -23,8 +23,8 @@ Declare source globs, output globs, dependencies, and a command:
     {
       "name": "bundle",
       "command": { "program": "pnpm", "args": ["build"] },
-      "inputs": ["src/**/*.ts", "package.json", "pnpm-lock.yaml"],
-      "outputs": ["dist/**"],
+      "untracked_paths": ["!.cloudbuild/**", "!node_modules/.cache/**"],
+      "untracked_outputs": ["!**/*.log"],
       "dependencies": []
     }
   ]
@@ -39,5 +39,6 @@ cloudbuild graph
 cloudbuild cache stats
 ```
 
-The second build restores `dist` from the content-addressed cache without rerunning
-the command when inputs, environment, command, and dependencies are unchanged.
+Do not list ordinary source inputs. The first execution traces all reads, probes, and
+directory enumerations. A later build finds prior pathsets under the command's weak
+fingerprint, revalidates each observation, and computes the strong cache fingerprint.

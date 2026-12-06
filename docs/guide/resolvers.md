@@ -33,8 +33,6 @@ Response:
     {
       "name": "generated",
       "command": { "program": "tool", "args": ["build"] },
-      "inputs": ["tool.json"],
-      "outputs": ["generated/**"],
       "dependencies": []
     }
   ]

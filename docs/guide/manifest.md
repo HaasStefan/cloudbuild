@@ -4,6 +4,9 @@
 TypeScript to keep evaluation deterministic and avoid hidden code execution in the
 build daemon. A resolver can generate the JSON target list using any language.
 
+Source inputs are not declared. A cacheable target is traced by default, and runtime
+file and environment observations become its dynamic dependency set.
+
 ## Target
 
 ```json
@@ -17,14 +20,14 @@ build daemon. A resolver can generate the JSON target list using any language.
     "max_peak_memory_mb": 4096
   },
   "sandbox": "hermetic",
-  "inputs": ["Cargo.toml", "Cargo.lock", "src/**/*.rs"],
-  "outputs": ["target/debug/cloudbuild"],
+  "untracked_paths": ["!.cloudbuild/**", "!target/diagnostics/**"],
+  "untracked_outputs": ["!target/diagnostics/**"],
   "dependencies": ["generate"],
   "working_directory": ".",
   "env": { "RUSTFLAGS": "" },
-  "pass_env": ["CARGO_HOME"],
+  "untracked_env": ["CI", "GITHUB_*"],
   "cacheable": true,
-  "trace": false,
+  "trace": true,
   "timeout_seconds": 1200,
   "slow_threshold_ms": 5000
 }
@@ -33,22 +36,28 @@ build daemon. A resolver can generate the JSON target list using any language.
 See [resources and priority](./resources) and [hermetic builds](./hermetic) for
 policy details.
 
-Input and output patterns are relative to the workspace root and cannot escape with
-`..`. Directories are recursively expanded. Symlinks are hashed by link target.
+`outputs` is optional. When omitted, traced workspace writes are captured
+automatically. Explicit output roots are a compatibility/performance hint, not a
+requirement to enumerate every generated file.
 
-By default, only a small platform environment set such as `PATH`, `HOME`, and
-`SYSTEMROOT` is forwarded. Add names to `pass_env` when a target genuinely consumes
-them. Explicit `env` values always participate in the action key.
+The process inherits its environment. `untracked_env` opts volatile values out of the
+weak fingerprint, while explicit `env` values override inherited values.
 
 Targets at the same dependency level run concurrently, bounded by `--jobs`.
 
-## Action key
+Positive `inputs` are rejected for traced targets. `inputs` entries beginning with
+`!` remain accepted as legacy opt-out syntax. Prefer `untracked_paths`.
 
-The BLAKE3 key includes:
+## Two-phase fingerprint
+
+The weak BLAKE3 fingerprint includes:
 
 - Schema, platform, and architecture
-- Command, working directory, explicit environment, and inherited named environment
-- Relative path, content digest, length, and executable bit for every input
+- Command, working directory, inherited environment after exclusions, and explicit
+  environment overrides
+- Output scopes and observation exclusions
 - Dependency action keys
 
-Outputs are stored as individual BLAKE3-addressed blobs plus a JSON action record.
+That weak key maps to prior pathsets. Each pathset is revalidated against current file
+contents, probes, and directory membership to produce a strong fingerprint. Outputs
+are stored as individual BLAKE3-addressed blobs plus a JSON action record.

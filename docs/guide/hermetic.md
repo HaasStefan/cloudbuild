@@ -37,27 +37,22 @@ silently claiming it enforced.
 The tracer records reads, writes, metadata probes, and directory enumeration across
 child processes.
 
-## Missing dependencies
+## Automatically observed dependencies
 
-A workspace read, metadata probe, or enumeration is allowed when it is covered by:
+Source and tool inputs are not declared. Workspace and external reads, metadata
+probes, absent probes, and directory enumerations become a pathset. On cache lookup,
+the engine revalidates that pathset and all file or directory state it represents.
+Users opt out only where required with `untracked_paths`, negating `!` globs, or
+`untracked_env`.
 
-- The action's `inputs`
-- Declared output patterns from a direct dependency
-
-In observe mode, a violation appears in the report and log. In hermetic mode, the
-action fails after the trace has been persisted, so the missing declaration can be
-fixed without losing evidence.
-
-Directory patterns must be deliberately broad enough for tools that enumerate
-source trees. Narrow globs are preferred.
-
-## Double writes and unauthorized writes
+## Double writes
 
 CloudBuild rejects overlapping output sets during manifest validation. At runtime it
 also records every traced output write. If another action writes the same workspace
 path, the build fails with both target names. A hermetic action cannot write a
-workspace file outside its declared `outputs`; the OS sandbox prevents the write and
-the trace records a policy violation.
+outside the workspace. When `outputs` is omitted, traced writes inside the workspace
+are captured automatically. Explicit output roots narrow the writable sandbox for
+legacy tools.
 
 Temporary files outside the workspace are allowed for tools that need them, but they
 never become cache inputs.

@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+package cloudbuild.v1;
+
+service Worker {
+  rpc Capacity(CapacityRequest) returns (CapacityResponse);
+  rpc Execute(ExecuteRequest) returns (ExecuteResponse);
+}
+
+message CapacityRequest {}
+
+message CapacityResponse {
+  string agent_id = 1;
+  uint32 cpu_slots = 2;
+  uint32 available_cpu_slots = 3;
+  uint64 memory_mb = 4;
+  uint64 available_memory_mb = 5;
+  uint32 active_tasks = 6;
+}
+
+message ExecuteRequest {
+  string manifest_path = 1;
+  repeated string targets = 2;
+  uint32 jobs = 3;
+  uint32 memory_budget_mb = 4;
+  bool force = 5;
+  bool trace = 6;
+  bool hermetic = 7;
+  string request_id = 8;
+}
+
+message ExecuteResponse {
+  string agent_id = 1;
+  string request_id = 2;
+  string build_summary_json = 3;
+}

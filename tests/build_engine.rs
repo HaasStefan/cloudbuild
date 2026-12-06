@@ -3,8 +3,11 @@
 use std::path::Path;
 use std::time::Instant;
 
+use cloudbuild::cache::CacheManager;
 use cloudbuild::engine::{BuildEngine, BuildOptions};
+use cloudbuild::fingerprint::{compute_strong_fingerprint, observe_inputs};
 use cloudbuild::manifest::BuildManifest;
+use cloudbuild::trace::{AccessKind, FileAccess, TraceReport};
 use tempfile::TempDir;
 
 fn options() -> BuildOptions {
@@ -18,7 +21,16 @@ fn options() -> BuildOptions {
     }
 }
 
-async fn write_manifest(root: &Path, cache: serde_json::Value, targets: serde_json::Value) {
+async fn write_manifest(root: &Path, cache: serde_json::Value, mut targets: serde_json::Value) {
+    if let Some(targets) = targets.as_array_mut() {
+        for target in targets {
+            target
+                .as_object_mut()
+                .expect("target is an object")
+                .entry("trace")
+                .or_insert_with(|| serde_json::Value::Bool(false));
+        }
+    }
     let manifest = serde_json::json!({
         "version": 1,
         "workspace": { "name": "test", "root": "." },
@@ -34,7 +46,7 @@ async fn write_manifest(root: &Path, cache: serde_json::Value, targets: serde_js
 }
 
 #[tokio::test]
-async fn rebuilds_from_local_cache_and_invalidates_changed_inputs() {
+async fn rebuilds_from_local_cache_with_explicit_unsafe_opt_out() {
     let workspace = TempDir::new().unwrap();
     tokio::fs::create_dir(workspace.path().join("src"))
         .await
@@ -80,12 +92,8 @@ async fn rebuilds_from_local_cache_and_invalidates_changed_inputs() {
         b"one"
     );
 
-    tokio::fs::write(workspace.path().join("src/input.txt"), b"two")
-        .await
-        .unwrap();
-    let third = engine.build(&["copy".to_owned()]).await.unwrap();
-    assert_eq!(third.executed, 1);
-    assert_eq!(third.local_hits, 0);
+    let unsafe_third = engine.build(&["copy".to_owned()]).await.unwrap();
+    assert_eq!(unsafe_third.local_hits, 1);
 }
 
 #[tokio::test]
@@ -332,4 +340,122 @@ async fn rejects_double_write_output_sets() {
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("overlapping output patterns"));
+}
+
+#[tokio::test]
+async fn two_phase_lookup_revalidates_automatically_observed_inputs() {
+    let workspace = TempDir::new().unwrap();
+    tokio::fs::create_dir(workspace.path().join("src"))
+        .await
+        .unwrap();
+    tokio::fs::create_dir(workspace.path().join("out"))
+        .await
+        .unwrap();
+    tokio::fs::write(workspace.path().join("src/input.txt"), b"one")
+        .await
+        .unwrap();
+    tokio::fs::write(workspace.path().join("out/result.txt"), b"result")
+        .await
+        .unwrap();
+    write_manifest(
+        workspace.path(),
+        serde_json::json!({"directory": ".cloudbuild/cache"}),
+        serde_json::json!([{
+            "name": "auto",
+            "command": {"program": "echo", "args": ["ok"]},
+            "trace": false
+        }]),
+    )
+    .await;
+    let manifest = BuildManifest::load(workspace.path().join("cloudbuild.json"))
+        .await
+        .unwrap();
+    let target = manifest.target("auto").unwrap().clone();
+    let cache = CacheManager::open(&manifest).await.unwrap();
+    let weak = cache
+        .weak_fingerprint(&target, &std::collections::BTreeMap::new())
+        .await
+        .unwrap();
+    let trace = TraceReport {
+        backend: "test-kernel".to_owned(),
+        duration_ms: 1,
+        files: vec![
+            manifest.root.join("src/input.txt").display().to_string(),
+            manifest.root.join("out/result.txt").display().to_string(),
+        ],
+        accesses: vec![
+            FileAccess {
+                path: manifest.root.join("src/input.txt").display().to_string(),
+                kind: AccessKind::Read,
+            },
+            FileAccess {
+                path: manifest.root.join("out/result.txt").display().to_string(),
+                kind: AccessKind::Write,
+            },
+        ],
+        complete: true,
+    };
+    let observations = observe_inputs(&manifest.root, &trace, &[]).await.unwrap();
+    let fingerprint = compute_strong_fingerprint(&manifest.root, &weak, &observations)
+        .await
+        .unwrap();
+    let result = cache
+        .capture_outputs(&manifest.root, &target, fingerprint, Some(&trace), 1)
+        .await
+        .unwrap();
+    assert_eq!(result.outputs.len(), 1);
+    cache.store(&target, &result).await.unwrap();
+    tokio::fs::remove_file(workspace.path().join("out/result.txt"))
+        .await
+        .unwrap();
+    assert!(cache.lookup(&target, &weak).await.unwrap().is_some());
+    assert!(workspace.path().join("out/result.txt").is_file());
+
+    tokio::fs::write(workspace.path().join("src/input.txt"), b"two")
+        .await
+        .unwrap();
+    assert!(cache.lookup(&target, &weak).await.unwrap().is_none());
+
+    tokio::fs::remove_file(workspace.path().join("out/result.txt"))
+        .await
+        .unwrap();
+    let deletion_trace = TraceReport {
+        backend: "test-kernel".to_owned(),
+        duration_ms: 1,
+        files: Vec::new(),
+        accesses: vec![
+            FileAccess {
+                path: manifest.root.join("src/input.txt").display().to_string(),
+                kind: AccessKind::Read,
+            },
+            FileAccess {
+                path: manifest.root.join("out/result.txt").display().to_string(),
+                kind: AccessKind::Write,
+            },
+        ],
+        complete: true,
+    };
+    let observations = observe_inputs(&manifest.root, &deletion_trace, &[])
+        .await
+        .unwrap();
+    let fingerprint = compute_strong_fingerprint(&manifest.root, &weak, &observations)
+        .await
+        .unwrap();
+    let deletion = cache
+        .capture_outputs(
+            &manifest.root,
+            &target,
+            fingerprint,
+            Some(&deletion_trace),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(deletion.deleted_paths.len(), 1);
+    cache.store(&target, &deletion).await.unwrap();
+    tokio::fs::write(workspace.path().join("out/result.txt"), b"stale")
+        .await
+        .unwrap();
+    assert!(cache.lookup(&target, &weak).await.unwrap().is_some());
+    assert!(!workspace.path().join("out/result.txt").exists());
 }

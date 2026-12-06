@@ -21,12 +21,6 @@ Measure a cold command, an unchanged cache hit, and an input-changing run separa
 /usr/bin/time cloudbuild build compile
 ```
 
-## VS Code validation
-
-CloudBuild validated the full VS Code `compile` command on macOS. The first run used
-27.17 seconds wall time. An unchanged cache hit used 4.84 seconds with no tool
-execution and validated 25,513 restored outputs.
-
 File hashing and existing-output verification use bounded concurrent I/O. The
 bounded queue is capped at 64 files, avoiding an open file descriptor spike while
 parallelizing large monorepos.
@@ -34,3 +28,10 @@ parallelizing large monorepos.
 Run a force build with `--format json` to separate command execution, action lookup,
 and restoration in machine-readable summaries. Target stdout is redirected to stderr
 in JSON mode, so scripts can parse standard output without build-log contamination.
+
+## Distributed placement
+
+The scheduler queries worker capacity before every ready-level wave. Use machine
+metrics and per-target `cpu_weight`/`memory_budget_mb` to avoid overcommitting a worker.
+Run with `--format json` and compare `actions`, `executed`, `local_hits`,
+`remote_hits`, and `peak_memory_mb` across agent fleets.

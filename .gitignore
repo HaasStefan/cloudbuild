@@ -5,3 +5,4 @@
 .cloudbuild/
 *.trace
 examples/hello/out/
+examples/**/out/

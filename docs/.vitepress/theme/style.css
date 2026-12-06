@@ -1,0 +1,104 @@
+:root {
+  --vp-c-brand-1: #00c79a;
+  --vp-c-brand-2: #00a97f;
+  --vp-c-brand-3: #008666;
+  --vp-c-brand-soft: rgba(0, 199, 154, 0.16);
+  --vp-c-tip-1: #00c79a;
+  --vp-c-tip-soft: rgba(0, 199, 154, 0.12);
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(135deg, #bfffee 8%, #00c79a 54%, #008866);
+  --vp-home-hero-image-background-image:
+    radial-gradient(circle at 48% 45%, rgba(0, 199, 154, 0.32), transparent 40%),
+    radial-gradient(circle at 66% 58%, rgba(0, 104, 74, 0.3), transparent 42%);
+  --vp-home-hero-image-filter: blur(62px);
+  --vp-c-bg: #f7fffc;
+  --vp-c-bg-soft: #edf9f5;
+}
+
+.dark {
+  --vp-c-bg: #020806;
+  --vp-c-bg-soft: #06120f;
+  --vp-c-bg-mute: #0a1c17;
+  --vp-c-bg-alt: #07100e;
+  --vp-c-text-1: #e2fff5;
+  --vp-c-text-2: #a8cbbf;
+  --vp-c-text-3: #73958b;
+  --vp-c-divider: rgba(0, 199, 154, 0.18);
+  --vp-c-gutter: rgba(0, 199, 154, 0.13);
+  --vp-c-border: rgba(0, 199, 154, 0.22);
+  --vp-c-border-soft: rgba(0, 199, 154, 0.12);
+  --vp-code-bg: #07110e;
+}
+
+.VPNavBar {
+  border-bottom: 1px solid var(--vp-c-divider);
+  backdrop-filter: blur(16px);
+}
+
+.VPNavBarTitle .logo {
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
+  border: 0;
+  background: transparent;
+  filter: drop-shadow(0 0 10px rgba(0, 199, 154, 0.22));
+}
+
+.VPHero .image-bg {
+  opacity: 0.85;
+}
+
+.VPHero .image-container {
+  border-radius: 32px;
+}
+
+.VPHero .image-container .image-src {
+  width: min(440px, 72vw);
+  border: 1px solid rgba(0, 199, 154, 0.42);
+  border-radius: 28px;
+  box-shadow:
+    0 0 0 8px rgba(0, 199, 154, 0.04),
+    0 32px 90px rgba(0, 0, 0, 0.5),
+    0 0 55px rgba(0, 199, 154, 0.15);
+}
+
+.VPHome {
+  background-image:
+    linear-gradient(rgba(0, 199, 154, 0.035) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 199, 154, 0.035) 1px, transparent 1px);
+  background-size: 48px 48px;
+  background-position: center top;
+}
+
+.VPFeature {
+  border-color: rgba(0, 199, 154, 0.16);
+  background: linear-gradient(145deg, rgba(0, 199, 154, 0.07), rgba(0, 0, 0, 0));
+  transition: border-color 160ms ease, transform 160ms ease, box-shadow 160ms ease;
+}
+
+.VPFeature:hover {
+  border-color: rgba(0, 199, 154, 0.42);
+  transform: translateY(-2px);
+  box-shadow: 0 18px 50px rgba(0, 104, 74, 0.09);
+}
+
+.vp-doc a {
+  text-decoration-color: rgba(0, 199, 154, 0.4);
+  text-underline-offset: 3px;
+}
+
+.vp-doc blockquote {
+  border-left-color: var(--vp-c-brand-1);
+  background: var(--vp-c-brand-soft);
+}
+
+.vp-doc div[class*='language-'] {
+  border: 1px solid rgba(0, 199, 154, 0.14);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.16);
+}
+
+@media (max-width: 959px) {
+  .VPHero .image-container .image-src {
+    width: min(360px, 78vw);
+  }
+}

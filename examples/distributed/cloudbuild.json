@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "workspace": { "name": "distributed-smoke", "root": "." },
+  "cache": { "directory": ".cloudbuild/cache", "read": true, "write": true },
+  "targets": [
+    {
+      "name": "left",
+      "priority": 10,
+      "command": {
+        "program": "sh",
+        "args": ["-c", "mkdir -p out && echo left > out/left.txt"]
+      },
+      "cacheable": true
+    },
+    {
+      "name": "right",
+      "priority": 5,
+      "command": {
+        "program": "sh",
+        "args": ["-c", "mkdir -p out && echo right > out/right.txt"]
+      },
+      "cacheable": true
+    },
+    {
+      "name": "aggregate",
+      "dependencies": ["left", "right"],
+      "command": {
+        "program": "sh",
+        "args": ["-c", "cat out/left.txt out/right.txt > out/all.txt"]
+      },
+      "cacheable": true
+    }
+  ]
+}

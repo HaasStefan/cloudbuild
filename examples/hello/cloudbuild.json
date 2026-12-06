@@ -9,14 +9,12 @@
         "program": "sh",
         "args": ["-c", "mkdir -p out && cat src/input.txt > out/message.txt"]
       },
-      "inputs": ["src/input.txt"],
-      "outputs": ["out/message.txt"],
+      "untracked_paths": ["!.cloudbuild/**"],
       "dependencies": [],
       "working_directory": ".",
       "env": {},
-      "pass_env": [],
       "cacheable": true,
-      "trace": false
+      "trace": true
     }
   ]
 }

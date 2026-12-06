@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,6 +9,7 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::cache::{CacheManager, CacheOutcome};
+use crate::fingerprint::{compute_strong_fingerprint, observe_inputs};
 use crate::graph::BuildGraph;
 use crate::manifest::ResolvedManifest;
 use crate::trace;
@@ -23,8 +24,9 @@ pub struct BuildOptions {
     pub output_to_stderr: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, serde::Deserialize, Serialize)]
 pub struct ActionSummary {
+    pub agent: String,
     pub target: String,
     pub action_key: String,
     pub cache: String,
@@ -33,7 +35,7 @@ pub struct ActionSummary {
     pub peak_memory_mb: u64,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, Serialize)]
 pub struct BuildSummary {
     pub elapsed_ms: u64,
     pub actions: usize,
@@ -142,14 +144,15 @@ impl BuildEngine {
                             })
                             .collect::<Result<BTreeMap<_, _>>>()?
                     };
-                    let action_key = cache
-                        .action_key(&manifest.root, &target, &dependency_keys)
+                    let weak_fingerprint = cache
+                        .weak_fingerprint(&target, &dependency_keys)
                         .await?;
+                    let mut action_key = weak_fingerprint.clone();
                     let action_started = Instant::now();
                     let mut cache_outcome = CacheOutcome::Miss;
                     if !options.force && target.cacheable {
                         if let Some((record, outcome)) =
-                            cache.lookup(&action_key, &target.outputs).await?
+                            cache.lookup(&target, &weak_fingerprint).await?
                         {
                             if record
                                 .outputs
@@ -157,6 +160,7 @@ impl BuildEngine {
                                 .all(|output| manifest.root.join(&output.path).is_file())
                             {
                                 cache_outcome = outcome;
+                                action_key = record.action_key.clone();
                             }
                         }
                     }
@@ -179,67 +183,69 @@ impl BuildEngine {
                         )
                         .await?;
                         if let Some(report) = &mut execution.trace {
-                            analyze_file_access(&manifest, &target, report, &dependencies)?;
                             register_writes(&manifest.root, &target, report, &writers).await?;
-                            let strict = options.hermetic
-                                || target.sandbox == crate::manifest::SandboxMode::Hermetic;
                             let trace_path = cache.root().join("traces").join(format!(
                                 "{}-{}.json",
                                 target.name.replace('/', "_"),
-                                action_key
+                                weak_fingerprint
                             ));
                             if let Some(parent) = trace_path.parent() {
                                 tokio::fs::create_dir_all(parent).await?;
                             }
                             tokio::fs::write(&trace_path, serde_json::to_vec_pretty(report)?)
                                 .await?;
-                            if !report.undeclared.is_empty() {
-                                tracing::warn!(
-                                    target = %target.name,
-                                    count = report.undeclared.len(),
-                                    "target accessed files not declared as inputs"
-                                );
-                            }
-                            if !report.unauthorized_writes.is_empty() {
-                                tracing::warn!(
-                                    target = %target.name,
-                                    count = report.unauthorized_writes.len(),
-                                    "target wrote files outside declared outputs"
-                                );
-                            }
-                            ensure!(
-                                !strict
-                                    || (report.undeclared.is_empty()
-                                        && report.unauthorized_writes.is_empty()),
-                                "hermetic validation failed for target {}: {} undeclared reads and {} unauthorized writes",
-                                target.name,
-                                report.undeclared.len(),
-                                report.unauthorized_writes.len()
-                            );
                         }
                         if target.cacheable {
+                            let trace = execution.trace.as_ref();
+                            let mut untracked_paths = target.untracked_paths.clone();
+                            untracked_paths.extend(target.untracked_outputs.iter().cloned());
+                            untracked_paths.extend(target.outputs.iter().cloned());
+                            untracked_paths.extend(
+                                target
+                                    .inputs
+                                    .iter()
+                                    .filter(|pattern| pattern.starts_with('!'))
+                                    .cloned(),
+                            );
+                            let observations = if let Some(trace) = trace {
+                                observe_inputs(&manifest.root, trace, &untracked_paths).await?
+                            } else {
+                                ensure!(
+                                    !target.outputs.is_empty() || !target.inputs.is_empty(),
+                                    "target {} opted out of tracing and has no legacy input/output scope",
+                                    target.name
+                                );
+                                Vec::new()
+                            };
+                            let fingerprint = compute_strong_fingerprint(
+                                &manifest.root,
+                                &weak_fingerprint,
+                                &observations,
+                            )
+                            .await?;
                             let record = cache
                                 .capture_outputs(
                                     &manifest.root,
                                     &target,
-                                    &action_key,
+                                    fingerprint,
+                                    trace,
                                     execution.duration_ms,
                                 )
                                 .await?;
-                            cache.store(&record).await?;
+                            action_key = record.action_key.clone();
+                            cache.store(&target, &record).await?;
                         }
                         Some(execution)
                     } else {
                         None
                     };
                     let duration_ms = action_started.elapsed().as_millis() as u64;
-                    keys.lock()
-                        .await
-                        .insert(target.name.clone(), action_key.clone());
+                    keys.lock().await.insert(target.name.clone(), action_key.clone());
                     let slow = execution
                         .as_ref()
                         .is_some_and(|report| report.duration_ms > target.slow_threshold_ms);
                     Ok::<_, anyhow::Error>(ActionSummary {
+                        agent: "local".to_owned(),
                         target: target.name,
                         action_key,
                         cache: match cache_outcome {
@@ -280,73 +286,6 @@ impl BuildEngine {
     }
 }
 
-fn analyze_file_access(
-    manifest: &ResolvedManifest,
-    target: &crate::TargetSpec,
-    report: &mut trace::TraceReport,
-    dependencies: &[String],
-) -> Result<()> {
-    let declared = crate::cache::expand_patterns(&manifest.root, &target.inputs)?
-        .into_iter()
-        .filter_map(|path| path.strip_prefix(&manifest.root).ok().map(PathBuf::from))
-        .collect::<HashSet<_>>();
-    let mut dependency_outputs = HashSet::new();
-    for dependency in dependencies {
-        let target = manifest.target(dependency)?;
-        for path in crate::cache::expand_patterns(&manifest.root, &target.outputs)? {
-            if let Ok(relative) = path.strip_prefix(&manifest.root) {
-                dependency_outputs.insert(relative.to_path_buf());
-            }
-        }
-    }
-    for access in &report.accesses {
-        let path = Path::new(&access.path);
-        let Ok(relative) = path.strip_prefix(&manifest.root) else {
-            continue;
-        };
-        match access.kind {
-            trace::AccessKind::Read
-            | trace::AccessKind::Metadata
-            | trace::AccessKind::Enumerate => {
-                let allowed = declared.contains(relative)
-                    || dependency_outputs.contains(relative)
-                    || target
-                        .inputs
-                        .iter()
-                        .any(|pattern| pattern_allows_relative(pattern, relative, access.kind))
-                    || dependencies.iter().any(|dependency| {
-                        manifest.target(dependency).is_ok_and(|dependency| {
-                            dependency.outputs.iter().any(|pattern| {
-                                pattern_allows_relative(pattern, relative, access.kind)
-                            })
-                        })
-                    });
-                if !allowed {
-                    report
-                        .undeclared
-                        .push(relative.to_string_lossy().replace('\\', "/"));
-                }
-            }
-            trace::AccessKind::Write => {
-                if !target
-                    .outputs
-                    .iter()
-                    .any(|pattern| pattern_matches_relative(pattern, relative))
-                {
-                    report
-                        .unauthorized_writes
-                        .push(relative.to_string_lossy().replace('\\', "/"));
-                }
-            }
-        }
-    }
-    report.undeclared.sort();
-    report.undeclared.dedup();
-    report.unauthorized_writes.sort();
-    report.unauthorized_writes.dedup();
-    Ok(())
-}
-
 async fn register_writes(
     root: &Path,
     target: &crate::TargetSpec,
@@ -373,31 +312,4 @@ async fn register_writes(
         }
     }
     Ok(())
-}
-
-fn pattern_allows_relative(pattern: &str, relative: &Path, kind: trace::AccessKind) -> bool {
-    let prefix = static_prefix(pattern);
-    let prefix = Path::new(prefix);
-    if relative == prefix
-        || glob::Pattern::new(pattern).is_ok_and(|glob| glob.matches_path(relative))
-    {
-        return true;
-    }
-    kind == trace::AccessKind::Enumerate && prefix.starts_with(relative)
-}
-
-fn pattern_matches_relative(pattern: &str, relative: &Path) -> bool {
-    let pattern = pattern.trim_end_matches("/**").trim_end_matches("\\**");
-    if relative == Path::new(pattern) || relative.starts_with(pattern) {
-        return true;
-    }
-    glob::Pattern::new(pattern).is_ok_and(|pattern| pattern.matches_path(relative))
-}
-
-fn static_prefix(pattern: &str) -> &str {
-    let Some(index) = pattern.find(['*', '?', '[']) else {
-        return pattern;
-    };
-    let prefix = &pattern[..index];
-    prefix.trim_end_matches(['/', '\\'])
 }

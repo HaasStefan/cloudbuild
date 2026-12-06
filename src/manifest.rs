@@ -109,16 +109,20 @@ pub struct TargetSpec {
     #[serde(default)]
     pub outputs: Vec<String>,
     #[serde(default)]
+    pub untracked_paths: Vec<String>,
+    #[serde(default)]
+    pub untracked_outputs: Vec<String>,
+    #[serde(default)]
+    pub untracked_env: Vec<String>,
+    #[serde(default)]
     pub dependencies: Vec<String>,
     #[serde(default)]
     pub working_directory: PathBuf,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    #[serde(default)]
-    pub pass_env: Vec<String>,
     #[serde(default = "default_true")]
     pub cacheable: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub trace: bool,
     pub timeout_seconds: Option<u64>,
     #[serde(default = "default_slow_threshold")]
@@ -189,8 +193,13 @@ pub struct CachedOutput {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActionResult {
     pub action_key: String,
+    pub weak_fingerprint: String,
+    pub pathset_fingerprint: String,
+    pub observations: Vec<crate::fingerprint::ObservedInput>,
     pub duration_ms: u64,
     pub outputs: Vec<CachedOutput>,
+    #[serde(default)]
+    pub deleted_paths: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -292,6 +301,8 @@ impl ResolvedManifest {
             );
             validate_relative_path_list(&target.inputs, "input pattern", &target.name)?;
             validate_relative_path_list(&target.outputs, "output pattern", &target.name)?;
+            validate_opt_out_patterns(&target.untracked_paths, "untracked path", &target.name)?;
+            validate_opt_out_patterns(&target.untracked_outputs, "untracked output", &target.name)?;
             resolve_inside_root(
                 &self.root,
                 &target.working_directory,
@@ -305,6 +316,11 @@ impl ResolvedManifest {
             ensure!(
                 target.resources.cpu_weight > 0,
                 "target {} cpu_weight must be greater than zero",
+                target.name
+            );
+            ensure!(
+                !target.trace || target.inputs.iter().all(|pattern| pattern.starts_with('!')),
+                "target {} cannot opt into static inputs; tracing is automatic and inputs only accepts ! exclusion patterns",
                 target.name
             );
         }
@@ -415,6 +431,20 @@ fn validate_relative_path_list(patterns: &[String], label: &str, target: &str) -
                     .split(['/', '\\'])
                     .all(|component| !component.is_empty()),
             "{label} for target {target} contains an invalid empty component: {pattern}"
+        );
+    }
+
+    Ok(())
+}
+
+fn validate_opt_out_patterns(patterns: &[String], label: &str, target: &str) -> Result<()> {
+    for pattern in patterns {
+        let pattern = pattern.strip_prefix('!').unwrap_or(pattern);
+        ensure!(
+            !Path::new(pattern)
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir)),
+            "{label} pattern for target {target} cannot contain '..': {pattern}"
         );
     }
     Ok(())

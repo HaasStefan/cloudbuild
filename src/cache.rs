@@ -6,16 +6,18 @@ use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjectPath;
 use object_store::{Error as ObjectStoreError, ObjectStore};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use walkdir::WalkDir;
 
+use crate::fingerprint::{PathsetIndex, compute_strong_fingerprint, weak_fingerprint};
 use crate::manifest::{
     ActionResult, CachedOutput, RemoteCacheConfig, ResolvedManifest, TargetSpec,
 };
+use crate::trace::TraceReport;
 
 #[derive(Clone, Debug)]
 pub enum CacheOutcome {
@@ -69,6 +71,8 @@ impl CacheManager {
             .unwrap_or_else(|| manifest.root.join(".cloudbuild/cache"));
         tokio::fs::create_dir_all(root.join("actions")).await?;
         tokio::fs::create_dir_all(root.join("blobs")).await?;
+        tokio::fs::create_dir_all(root.join("indexes")).await?;
+        tokio::fs::create_dir_all(root.join("state")).await?;
         let remote = match manifest.manifest.cache.remote.as_ref() {
             Some(config) => Some(RemoteBackend::open(config, &manifest.root).await?),
             None => None,
@@ -90,34 +94,71 @@ impl CacheManager {
 
     pub async fn lookup(
         &self,
-        key: &str,
-        output_patterns: &[String],
+        target: &TargetSpec,
+        weak: &str,
     ) -> Result<Option<(ActionResult, CacheOutcome)>> {
         if !self.read {
             return Ok(None);
         }
-        if let Some(result) = self.local.read_action(key).await? {
-            self.restore(&result, output_patterns).await?;
-            return Ok(Some((result, CacheOutcome::LocalHit)));
+        let mut candidates = BTreeSet::new();
+        if let Some(index) = self.local.read_index(weak).await? {
+            candidates.extend(index.candidates);
         }
-        let Some(remote) = &self.remote else {
-            return Ok(None);
-        };
-        let Some(bytes) = remote.get(&format!("actions/{key}.json")).await? else {
-            return Ok(None);
-        };
-        let result: ActionResult =
-            serde_json::from_slice(&bytes).context("remote action record is invalid")?;
-        self.restore(&result, output_patterns).await?;
-        self.local.write_action(&result).await?;
-        Ok(Some((result, CacheOutcome::RemoteHit)))
+        if let Some(remote) = &self.remote {
+            if let Some(bytes) = remote.get(&format!("indexes/{weak}.json")).await? {
+                let index: PathsetIndex =
+                    serde_json::from_slice(&bytes).context("remote pathset index is invalid")?;
+                candidates.extend(index.candidates);
+            }
+        }
+        for candidate in candidates.into_iter().rev() {
+            let (result, origin) = if let Some(result) = self.local.read_action(&candidate).await? {
+                (result, CacheOutcome::LocalHit)
+            } else if let Some(remote) = &self.remote {
+                let Some(bytes) = remote.get(&format!("actions/{candidate}.json")).await? else {
+                    continue;
+                };
+                let result: ActionResult =
+                    serde_json::from_slice(&bytes).context("remote action record is invalid")?;
+                self.local.write_action(&result).await?;
+                (result, CacheOutcome::RemoteHit)
+            } else {
+                continue;
+            };
+            let strong =
+                compute_strong_fingerprint(&self.local.workspace_root, weak, &result.observations)
+                    .await?;
+            if strong.pathset_fingerprint != result.pathset_fingerprint
+                || strong.strong_fingerprint != result.action_key
+                || strong.weak_fingerprint != result.weak_fingerprint
+            {
+                continue;
+            }
+            self.restore(&result, target).await?;
+            self.local.write_state(&target.name, &result).await?;
+            return Ok(Some((result, origin)));
+        }
+        Ok(None)
     }
 
-    pub async fn store(&self, result: &ActionResult) -> Result<()> {
+    pub async fn store(&self, target: &TargetSpec, result: &ActionResult) -> Result<()> {
         if !self.write {
             return Ok(());
         }
         self.local.write_action(result).await?;
+        self.local.write_state(&target.name, result).await?;
+        let mut index = self
+            .local
+            .read_index(&result.weak_fingerprint)
+            .await?
+            .unwrap_or_else(|| PathsetIndex {
+                weak_fingerprint: result.weak_fingerprint.clone(),
+                candidates: Vec::new(),
+            });
+        if !index.candidates.contains(&result.action_key) {
+            index.candidates.push(result.action_key.clone());
+        }
+        self.local.write_index(&index).await?;
         if let Some(remote) = &self.remote {
             for output in &result.outputs {
                 let source = self.local.blob_path(&output.digest);
@@ -134,6 +175,22 @@ impl CacheManager {
                     serde_json::to_vec_pretty(result)?,
                 )
                 .await?;
+            if let Some(bytes) = remote
+                .get(&format!("indexes/{}.json", result.weak_fingerprint))
+                .await?
+            {
+                let remote_index: PathsetIndex =
+                    serde_json::from_slice(&bytes).context("remote pathset index is invalid")?;
+                index.candidates.extend(remote_index.candidates);
+                index.candidates.sort();
+                index.candidates.dedup();
+            }
+            remote
+                .put(
+                    &format!("indexes/{}.json", result.weak_fingerprint),
+                    serde_json::to_vec_pretty(&index)?,
+                )
+                .await?;
         }
         Ok(())
     }
@@ -142,12 +199,48 @@ impl CacheManager {
         &self,
         root: &Path,
         target: &TargetSpec,
-        action_key: &str,
+        fingerprint: crate::fingerprint::StrongFingerprint,
+        trace: Option<&TraceReport>,
         duration_ms: u64,
     ) -> Result<ActionResult> {
-        let files = expand_patterns(root, &target.outputs)?;
+        let mut paths = BTreeSet::new();
+        let mut deleted_paths = BTreeSet::new();
+        for path in expand_patterns(root, &target.outputs)? {
+            paths.insert(path);
+        }
+        if let Some(trace) = trace {
+            for access in &trace.accesses {
+                if access.kind != crate::trace::AccessKind::Write {
+                    continue;
+                }
+                let path = Path::new(&access.path);
+                if !path.starts_with(root) || is_path_ignored(root, path, &target.untracked_outputs)
+                {
+                    continue;
+                }
+                if path.is_dir() {
+                    for descendant in WalkDir::new(path).follow_links(false) {
+                        let descendant = descendant?;
+                        if descendant.file_type().is_file() {
+                            paths.insert(descendant.path().to_path_buf());
+                        }
+                    }
+                } else if path.is_file() {
+                    paths.insert(path.to_path_buf());
+                } else {
+                    deleted_paths.insert(
+                        path.strip_prefix(root)
+                            .context("deleted output escapes workspace root")?
+                            .to_path_buf(),
+                    );
+                }
+            }
+        }
+        let files = paths.into_iter().collect::<Vec<_>>();
         ensure!(
-            target.outputs.is_empty() || !files.is_empty(),
+            target.outputs.is_empty()
+                || !files.is_empty()
+                || trace.is_some_and(|trace| trace.accesses.is_empty()),
             "target {} completed without producing outputs",
             target.name
         );
@@ -179,9 +272,13 @@ impl CacheManager {
         }
         outputs.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(ActionResult {
-            action_key: action_key.to_owned(),
+            action_key: fingerprint.strong_fingerprint,
+            weak_fingerprint: fingerprint.weak_fingerprint,
+            pathset_fingerprint: fingerprint.pathset_fingerprint,
+            observations: fingerprint.observations,
             duration_ms,
             outputs,
+            deleted_paths: deleted_paths.into_iter().collect(),
         })
     }
 
@@ -223,7 +320,17 @@ impl CacheManager {
         })
     }
 
-    async fn restore(&self, result: &ActionResult, output_patterns: &[String]) -> Result<()> {
+    async fn restore(&self, result: &ActionResult, target: &TargetSpec) -> Result<()> {
+        for deleted in &result.deleted_paths {
+            ensure!(
+                !deleted.is_absolute()
+                    && !deleted
+                        .components()
+                        .any(|component| matches!(component, std::path::Component::ParentDir)),
+                "cache record contains an unsafe deletion path: {}",
+                deleted.display()
+            );
+        }
         let expected_paths: std::collections::HashSet<_> = result
             .outputs
             .iter()
@@ -278,7 +385,25 @@ impl CacheManager {
             );
             verified.push((output, bytes));
         }
-        for stale in expand_patterns(&self.local.workspace_root, output_patterns)? {
+        for deleted in &result.deleted_paths {
+            let path = self.local.workspace_root.join(deleted);
+            match tokio::fs::symlink_metadata(&path).await {
+                Ok(metadata) if metadata.is_dir() => tokio::fs::remove_dir_all(&path).await?,
+                Ok(_) => tokio::fs::remove_file(&path).await?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut stale_paths = expand_patterns(&self.local.workspace_root, &target.outputs)?;
+        if let Some(previous) = self.local.read_state(&target.name).await? {
+            stale_paths.extend(
+                previous
+                    .outputs
+                    .into_iter()
+                    .map(|output| self.local.workspace_root.join(output.path)),
+            );
+        }
+        for stale in BTreeSet::from_iter(stale_paths) {
             let relative = stale
                 .strip_prefix(&self.local.workspace_root)
                 .context("matched output escapes workspace root")?;
@@ -301,77 +426,36 @@ impl CacheManager {
         Ok(())
     }
 
-    pub async fn action_key(
+    pub async fn weak_fingerprint(
         &self,
-        root: &Path,
         target: &TargetSpec,
         dependency_keys: &BTreeMap<String, String>,
     ) -> Result<String> {
-        let mut hasher = blake3::Hasher::new();
-        hash_json(
-            &mut hasher,
-            &serde_json::json!({
-                "schema": 1,
-                "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
-                "name": target.name,
-                "command": target.command,
-                "working_directory": target.working_directory,
-                "inputs": target.inputs,
-                "outputs": target.outputs,
-                "env": target.env,
-                "dependencies": dependency_keys,
-            }),
-        )?;
-        for name in inherited_environment_names(&target.pass_env) {
-            hasher.update(name.as_bytes());
-            hasher.update(&[0]);
-            if let Ok(value) = std::env::var(&name) {
-                hasher.update(value.as_bytes());
-            }
-            hasher.update(&[0]);
-        }
-        let files = expand_patterns(root, &target.inputs)?;
-        let mut records = stream::iter(files)
-            .map(|path| async move {
-                let relative = path
-                    .strip_prefix(root)
-                    .with_context(|| format!("input {} escapes workspace root", path.display()))?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let metadata = tokio::fs::symlink_metadata(&path).await?;
-                let identity = if metadata.file_type().is_symlink() {
-                    let mut identity = b"link".to_vec();
-                    identity.extend_from_slice(
-                        tokio::fs::read_link(&path)
-                            .await?
-                            .to_string_lossy()
-                            .as_bytes(),
-                    );
-                    identity
-                } else {
-                    let bytes = tokio::fs::read(&path).await?;
-                    let mut identity = b"file".to_vec();
-                    identity.extend_from_slice(blake3::hash(&bytes).as_bytes());
-                    identity.extend_from_slice(&metadata.len().to_le_bytes());
-                    identity.push(is_executable(&metadata) as u8);
-                    identity
-                };
-                Ok::<_, anyhow::Error>((relative, identity))
-            })
-            .buffer_unordered(64)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-        records.sort_by(|left, right| left.0.cmp(&right.0));
-        for (relative, identity) in records {
-            hasher.update(relative.as_bytes());
-            hasher.update(&[0]);
-            hasher.update(&identity);
-            hasher.update(&[0]);
-        }
-        Ok(hasher.finalize().to_hex().to_string())
+        let mut untracked_paths = target.untracked_paths.clone();
+        untracked_paths.extend(
+            target
+                .inputs
+                .iter()
+                .filter(|pattern| pattern.starts_with('!'))
+                .cloned(),
+        );
+        let mut env = std::env::vars().collect::<BTreeMap<_, _>>();
+        env.extend(target.env.clone());
+        env.retain(|name, _| !matches_any_pattern(name, &target.untracked_env, false));
+        weak_fingerprint(&serde_json::json!({
+            "schema": 2,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "name": target.name,
+            "command": target.command,
+            "working_directory": target.working_directory,
+            "outputs": target.outputs,
+            "untracked_paths": untracked_paths,
+            "untracked_outputs": target.untracked_outputs,
+            "untracked_env": target.untracked_env,
+            "env": env,
+            "dependencies": dependency_keys,
+        }))
     }
 }
 
@@ -398,6 +482,41 @@ impl LocalCache {
             .root
             .join("actions")
             .join(format!("{}.json", result.action_key));
+        atomic_write(&path, &serde_json::to_vec_pretty(result)?, false).await
+    }
+
+    async fn read_index(&self, weak: &str) -> Result<Option<PathsetIndex>> {
+        let path = self.root.join("indexes").join(format!("{weak}.json"));
+        match tokio::fs::read(path).await {
+            Ok(bytes) => Ok(Some(
+                serde_json::from_slice(&bytes).context("local pathset index is invalid")?,
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn write_index(&self, index: &PathsetIndex) -> Result<()> {
+        let path = self
+            .root
+            .join("indexes")
+            .join(format!("{}.json", index.weak_fingerprint));
+        atomic_write(&path, &serde_json::to_vec_pretty(index)?, false).await
+    }
+
+    async fn read_state(&self, target: &str) -> Result<Option<ActionResult>> {
+        let path = self.root.join("state").join(format!("{target}.json"));
+        match tokio::fs::read(path).await {
+            Ok(bytes) => Ok(Some(
+                serde_json::from_slice(&bytes).context("local target state is invalid")?,
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn write_state(&self, target: &str, result: &ActionResult) -> Result<()> {
+        let path = self.root.join("state").join(format!("{target}.json"));
         atomic_write(&path, &serde_json::to_vec_pretty(result)?, false).await
     }
 
@@ -605,11 +724,6 @@ pub fn expand_patterns(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>>
     Ok(files.into_values().collect())
 }
 
-fn hash_json<T: Serialize>(hasher: &mut blake3::Hasher, value: &T) -> Result<()> {
-    hasher.update(&serde_json::to_vec(value)?);
-    Ok(())
-}
-
 #[cfg(unix)]
 fn is_executable(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -666,20 +780,25 @@ async fn atomic_write(path: &Path, bytes: &[u8], executable: bool) -> Result<()>
     Ok(())
 }
 
-pub fn inherited_environment_names(pass_env: &[String]) -> Vec<String> {
-    let defaults = if cfg!(windows) {
-        vec!["PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"]
-    } else {
-        vec!["PATH", "HOME", "TMPDIR"]
-    };
-    let mut names: Vec<String> = defaults.into_iter().map(str::to_owned).collect();
-    for name in pass_env {
-        if !names.iter().any(|existing| existing == name) {
-            names.push(name.clone());
-        }
-    }
-    names.sort();
-    names
+fn is_path_ignored(root: &Path, path: &Path, patterns: &[String]) -> bool {
+    patterns.iter().any(|raw| {
+        let pattern = raw
+            .strip_prefix('!')
+            .unwrap_or(raw)
+            .trim_start_matches("./");
+        glob::Pattern::new(pattern).is_ok_and(|pattern| {
+            path.strip_prefix(root)
+                .is_ok_and(|relative| pattern.matches_path(relative))
+                || pattern.matches_path(path)
+        })
+    })
+}
+
+fn matches_any_pattern(value: &str, patterns: &[String], _default: bool) -> bool {
+    patterns.iter().any(|pattern| {
+        let pattern = pattern.strip_prefix('!').unwrap_or(pattern);
+        glob::Pattern::new(pattern).is_ok_and(|glob| glob.matches(value))
+    })
 }
 
 #[cfg(test)]

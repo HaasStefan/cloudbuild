@@ -1,0 +1,37 @@
+name: CloudBuild distributed
+
+on:
+  workflow_dispatch:
+
+jobs:
+  orchestrate:
+    runs-on: [self-hosted, cloudbuild-orchestrator]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.87.0
+      - run: cargo install --path .
+      - name: Build with worker agents and the orchestrator
+        env:
+          CLOUDBUILD_WORKER_TOKEN: ${{ secrets.CLOUDBUILD_WORKER_TOKEN }}
+          CLOUDBUILD_WORKERS: ${{ vars.CLOUDBUILD_WORKERS }}
+        run: |
+          args=()
+          IFS=',' read -ra endpoints <<< "${CLOUDBUILD_WORKERS}"
+          for endpoint in "${endpoints[@]}"; do args+=(--worker "$endpoint"); done
+          cloudbuild orchestrate "${args[@]}" --format json
+
+  worker:
+    runs-on: [self-hosted, cloudbuild-worker]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [one, two, three]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.87.0
+      - run: cargo install --path .
+      - name: Run worker agent
+        env:
+          CLOUDBUILD_WORKER_TOKEN: ${{ secrets.CLOUDBUILD_WORKER_TOKEN }}
+          CLOUDBUILD_AGENT_ID: cloudbuild-${{ matrix.shard }}
+        run: cloudbuild worker --workspace "$GITHUB_WORKSPACE" --listen "0.0.0.0:50051"

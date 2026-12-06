@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
@@ -45,6 +45,10 @@ enum Commands {
     },
     /// Inspect or clear the cache.
     Cache(CacheCommand),
+    /// Run a gRPC CloudBuild worker.
+    Worker(WorkerCommand),
+    /// Run a distributed build with worker agents.
+    Orchestrate(OrchestratorCommand),
 }
 
 #[derive(Debug, Args)]
@@ -104,6 +108,52 @@ enum CacheCommands {
     Clear,
 }
 
+#[derive(Debug, Args)]
+struct WorkerCommand {
+    /// Workspace path shared by this worker's checkout.
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+    #[arg(long, default_value = "127.0.0.1:50051")]
+    listen: String,
+    #[arg(long, default_value_t = default_jobs() as u32)]
+    jobs: u32,
+    /// Worker-wide reserved memory budget in MiB. Zero uses available machine memory.
+    #[arg(long, default_value_t = 0)]
+    memory_budget_mb: u32,
+    #[arg(long, env = "CLOUDBUILD_AGENT_ID")]
+    agent_id: Option<String>,
+    #[arg(long, env = "CLOUDBUILD_WORKER_TOKEN")]
+    token: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct OrchestratorCommand {
+    #[command(flatten)]
+    manifest: ManifestArgs,
+    #[arg(value_name = "TARGET")]
+    targets: Vec<String>,
+    /// Repeat for each CloudBuild worker endpoint.
+    #[arg(long = "worker")]
+    workers: Vec<String>,
+    /// Do not schedule work on the orchestrator itself.
+    #[arg(long = "no-local", action = ArgAction::SetFalse, default_value_t = true)]
+    local: bool,
+    #[arg(short, long, default_value_t = default_jobs() as u32)]
+    jobs: u32,
+    #[arg(long, default_value_t = 0)]
+    memory_budget_mb: u32,
+    #[arg(long, action = ArgAction::SetTrue)]
+    force: bool,
+    #[arg(long, action = ArgAction::SetTrue)]
+    trace: bool,
+    #[arg(long, action = ArgAction::SetTrue)]
+    hermetic: bool,
+    #[arg(long, env = "CLOUDBUILD_WORKER_TOKEN")]
+    token: Option<String>,
+    #[arg(long, value_enum, default_value = "text")]
+    format: OutputFormat,
+}
+
 #[derive(Debug, Serialize)]
 struct GraphOutput {
     manifest: PathBuf,
@@ -128,6 +178,8 @@ pub async fn run() -> Result<()> {
         Commands::Doctor(command) => doctor(command).await,
         Commands::Init { directory } => init(&directory).await,
         Commands::Cache(command) => cache(command).await,
+        Commands::Worker(command) => worker(command).await,
+        Commands::Orchestrate(command) => orchestrate(command).await,
     }
 }
 
@@ -265,14 +317,12 @@ async fn init(directory: &Path) -> Result<()> {
             {
                 "name": "build",
                 "command": { "program": "echo", "args": ["hello from CloudBuild"] },
-                "inputs": ["cloudbuild.json"],
                 "outputs": [],
                 "dependencies": [],
                 "working_directory": ".",
                 "env": {},
-                "pass_env": [],
-                "cacheable": true,
-                "trace": false
+                "untracked_paths": ["!.cloudbuild/**"],
+                "cacheable": true
             }
         ]
     }))?;
@@ -306,10 +356,57 @@ async fn cache(command: CacheCommand) -> Result<()> {
             let stats = engine.cache().stats().await?;
             println!("{}", serde_json::to_string_pretty(&stats)?);
         }
+
         CacheCommands::Clear => {
             engine.cache().clear_local().await?;
             println!("cleared local cache");
         }
+    }
+    Ok(())
+}
+
+async fn worker(command: WorkerCommand) -> Result<()> {
+    crate::distributed::run_worker(crate::distributed::WorkerOptions {
+        workspace_root: tokio::fs::canonicalize(&command.workspace).await?,
+        listen: command
+            .listen
+            .parse()
+            .context("invalid worker listen address")?,
+        jobs: command.jobs,
+        memory_budget_mb: command.memory_budget_mb,
+        agent_id: command.agent_id.unwrap_or_else(|| {
+            std::env::var("RUNNER_NAME").unwrap_or_else(|_| "cloudbuild-worker".to_owned())
+        }),
+        auth_token: command.token,
+    })
+    .await
+}
+
+async fn orchestrate(command: OrchestratorCommand) -> Result<()> {
+    let summary = crate::distributed::orchestrate(crate::distributed::OrchestratorOptions {
+        manifest: command.manifest.manifest,
+        targets: command.targets,
+        workers: command.workers,
+        include_orchestrator: command.local,
+        jobs: command.jobs,
+        memory_budget_mb: command.memory_budget_mb,
+        auth_token: command.token,
+        force: command.force,
+        trace: command.trace,
+        hermetic: command.hermetic,
+    })
+    .await?;
+    match command.format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&summary)?),
+        OutputFormat::Text => println!(
+            "distributed build completed {} action(s) in {} ms: {} executed, {} local hit, {} remote hit, {} MiB peak",
+            summary.actions,
+            summary.elapsed_ms,
+            summary.executed,
+            summary.local_hits,
+            summary.remote_hits,
+            summary.peak_memory_mb
+        ),
     }
     Ok(())
 }

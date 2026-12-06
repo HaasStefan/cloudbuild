@@ -16,22 +16,21 @@ A minimal fork configuration compiles extensions and the main source in one targ
     "memory_budget_mb": 8192,
     "max_peak_memory_mb": 16384
   },
-  "inputs": [
-    "package.json",
-    "pnpm-lock.yaml",
-    "src/**/*.ts",
-    "src/**/*.json",
-    "build/**/*.ts",
-    "extensions/**/package.json",
-    "extensions/**/src/**/*.ts"
+  "untracked_paths": [
+    "!.cloudbuild/**",
+    "!node_modules/.cache/**",
+    "!**/*.log",
+    "!**/*.tsbuildinfo"
   ],
-  "outputs": ["out/**", "out-vscode/**", "extensions/**/out/**"],
+  "untracked_outputs": ["!**/*.log", "!**/*.tsbuildinfo"],
+  "untracked_env": ["GITHUB_*", "CI", "PWD", "OLDPWD", "SHLVL", "_"],
   "dependencies": [],
+  "trace": true,
   "timeout_seconds": 3600
 }
 ```
 
-Use `--trace` once after onboarding. Then compare undeclared files in the report
-with package-specific generated inputs and update globs. Avoid declaring `node_modules`
-unless the package manager graph itself is a build input, because hashing the entire
-dependency tree overwhelms the scheduler and prevents useful cache reuse.
+The first compile observes `node_modules`, package files, source, generated build
+configuration, absence probes, and enumerations automatically. Subsequent compiles
+revalidate that pathset. Add exclusions only for deliberate volatile state; do not
+list the source tree.
