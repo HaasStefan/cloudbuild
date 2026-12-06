@@ -3,3 +3,4 @@
 /docs/.vitepress/dist
 .cloudbuild/
 *.trace
+examples/hello/out/
