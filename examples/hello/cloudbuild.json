@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "workspace": { "name": "hello", "root": "." },
+  "cache": { "directory": ".cloudbuild/cache", "read": true, "write": true },
+  "targets": [
+    {
+      "name": "build",
+      "command": {
+        "program": "sh",
+        "args": ["-c", "mkdir -p out && cat src/input.txt > out/message.txt"]
+      },
+      "inputs": ["src/input.txt"],
+      "outputs": ["out/message.txt"],
+      "dependencies": [],
+      "working_directory": ".",
+      "env": {},
+      "pass_env": [],
+      "cacheable": true,
+      "trace": false
+    }
+  ]
+}

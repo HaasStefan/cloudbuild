@@ -1,0 +1,34 @@
+# Architecture
+
+```text
+cloudbuild.json
+      |
+      v
+Manifest validation -> optional custom resolver -> target DAG
+                                                     |
+                                                     v
+                                              parallel scheduler
+                                                     |
+                                      +--------------+--------------+
+                                      v                             v
+                               cache lookup                   process runner
+                                      |                             |
+                           local -> remote miss              optional OS tracer
+                                      |                             |
+                                      +---------- output capture <---+
+                                                     |
+                                                     v
+                                      action record + BLAKE3 blobs
+```
+
+The engine is a library plus a thin CLI. The scheduler only begins a target when all
+dependency action keys exist. A cache hit still validates and materializes every
+referenced output before that target is considered complete.
+
+Remote storage uses a provider-neutral adapter. S3 and Azure are built on the Rust
+`object_store` crate, directory storage uses the same interface, and command storage
+supports private systems without requiring a new engine release.
+
+Tracing is isolated from action execution. Linux wraps the command in `strace`.
+macOS starts `fs_usage` against the launched process ID. Reports never confer
+elevated permission and never suppress capability errors.

@@ -1,0 +1,36 @@
+[package]
+name = "cloudbuild"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+description = "A fast, cross-platform, content-addressed build engine written in Rust"
+license = "Apache-2.0"
+repository = "https://github.com/HaasStefan/cloudbuild"
+readme = "README.md"
+keywords = ["build", "cache", "incremental", "rust"]
+categories = ["development-tools::build-utils"]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+blake3 = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+futures = "0.3"
+glob = "0.3"
+object_store = { version = "0.12", features = ["aws", "azure"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true
