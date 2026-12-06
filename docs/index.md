@@ -5,7 +5,7 @@ hero:
   text: A fast build engine written in Rust
   tagline: Deterministic actions, flexible object storage, and file tracing from Linux to macOS.
   image:
-    src: /cloudbuild-logo.png
+    src: /cloudbuild-mark.png
     alt: CloudBuild cloud and connected build nodes logo
   actions:
     - theme: brand

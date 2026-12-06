@@ -45,29 +45,18 @@
 }
 
 .VPHero .image-bg {
-  opacity: 0.85;
-}
-
-.VPHero .image-container {
-  border-radius: 32px;
+  opacity: 0.42;
 }
 
 .VPHero .image-container .image-src {
-  width: min(440px, 72vw);
-  border: 1px solid rgba(0, 199, 154, 0.42);
-  border-radius: 28px;
-  box-shadow:
-    0 0 0 8px rgba(0, 199, 154, 0.04),
-    0 32px 90px rgba(0, 0, 0, 0.5),
-    0 0 55px rgba(0, 199, 154, 0.15);
+  width: min(470px, 76vw);
+  border: 0;
+  filter: drop-shadow(0 24px 44px rgba(0, 0, 0, 0.28))
+    drop-shadow(0 0 18px rgba(0, 199, 154, 0.16));
 }
 
 .VPHome {
-  background-image:
-    linear-gradient(rgba(0, 199, 154, 0.035) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(0, 199, 154, 0.035) 1px, transparent 1px);
-  background-size: 48px 48px;
-  background-position: center top;
+  background: var(--vp-c-bg);
 }
 
 .VPFeature {
